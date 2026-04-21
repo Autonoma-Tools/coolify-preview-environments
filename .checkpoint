@@ -1,9 +1,0 @@
-{
-  "version": 1,
-  "slug": "coolify-preview-environments",
-  "step": "created",
-  "completed_specs": [],
-  "pending_specs": ["docker-compose-preview", "gha-coolify-preview", "gha-coolify-teardown", "trigger-autonoma"],
-  "created_at": "2026-04-21T00:00:00Z",
-  "updated_at": "2026-04-21T00:00:00Z"
-}
