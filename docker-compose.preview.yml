@@ -1,0 +1,52 @@
+# docker-compose.preview.yml
+#
+# Minimal Docker Compose definition for a per-PR Coolify preview environment.
+# Coolify reads this file (selected as the Docker Compose source in the UI or via
+# the API) and creates the service for each preview application.
+#
+# BASE_URL is injected per-PR by the GitHub Actions workflow
+# (.github/workflows/coolify-preview.yml) so that each preview instance knows its
+# own public URL (e.g. https://pr-42.preview.yourdomain.com).
+#
+# Traefik labels tell Coolify's built-in Traefik reverse proxy how to route
+# traffic to this service. Coolify fills in the final host rule based on the
+# application's fqdn field, but we keep the labels here so the service also
+# works outside Coolify (e.g. local docker compose up).
+
+services:
+  app:
+    # Replace with your own image or a build block.
+    # Example build block:
+    #   build:
+    #     context: .
+    #     dockerfile: Dockerfile
+    image: ghcr.io/your-org/your-app:latest
+    restart: unless-stopped
+    environment:
+      # BASE_URL is injected per-PR by the GitHub Actions workflow.
+      # Default is only used for local docker compose up runs.
+      BASE_URL: ${BASE_URL:-http://localhost:3000}
+      # DATABASE_URL should point at a per-PR database (e.g. a branched Neon
+      # or Supabase database). Populate it via Coolify environment variables
+      # or the GitHub Actions workflow.
+      DATABASE_URL: ${DATABASE_URL:-postgres://postgres:postgres@db:5432/app}
+      NODE_ENV: production
+      PORT: "3000"
+    expose:
+      - "3000"
+    healthcheck:
+      test: ["CMD", "wget", "--quiet", "--tries=1", "--spider", "http://localhost:3000/health"]
+      interval: 10s
+      timeout: 5s
+      retries: 10
+      start_period: 20s
+    labels:
+      # Tell Traefik to proxy this service.
+      - "traefik.enable=true"
+      # Coolify overrides the Host rule based on the application's fqdn, but we
+      # keep a sensible default here. `BASE_URL` is the public HTTPS URL.
+      - "traefik.http.routers.app.rule=Host(`${PREVIEW_HOST:-localhost}`)"
+      - "traefik.http.routers.app.entrypoints=websecure"
+      - "traefik.http.routers.app.tls=true"
+      - "traefik.http.routers.app.tls.certresolver=letsencrypt"
+      - "traefik.http.services.app.loadbalancer.server.port=3000"

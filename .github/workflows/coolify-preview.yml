@@ -1,0 +1,199 @@
+# .github/workflows/coolify-preview.yml
+#
+# Create or update a Coolify preview application for every pull request.
+#
+# Flow:
+#   1. On PR opened/synchronize/reopened, call the Coolify REST API to create
+#      (or update) an application named preview-pr-<number>.
+#   2. Set the fqdn to pr-<number>.preview.yourdomain.com (requires a wildcard
+#      DNS A record + wildcard Let's Encrypt cert in Coolify).
+#   3. Trigger a deploy and poll /health until the app is healthy.
+#   4. Trigger the Autonoma E2E test suite against the preview URL.
+#
+# Required repository secrets:
+#   COOLIFY_API_TOKEN  - Coolify personal access token
+#   COOLIFY_BASE_URL   - Base URL of your Coolify server, e.g. https://coolify.example.com
+#   AUTONOMA_API_KEY   - Autonoma API key used by scripts/trigger-autonoma.sh
+#
+# Optional repository variables (vars) - change to match your setup:
+#   COOLIFY_PROJECT_UUID     - UUID of the Coolify project that owns the previews
+#   COOLIFY_SERVER_UUID      - UUID of the server to deploy the preview on
+#   COOLIFY_DESTINATION_UUID - UUID of the Docker destination
+#   PREVIEW_DOMAIN           - Wildcard-covered domain, e.g. preview.yourdomain.com
+
+name: Coolify Preview
+
+on:
+  pull_request:
+    types: [opened, synchronize, reopened]
+
+concurrency:
+  group: coolify-preview-${{ github.event.pull_request.number }}
+  cancel-in-progress: true
+
+jobs:
+  deploy-preview:
+    name: Create or update preview
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    env:
+      PR_NUMBER: ${{ github.event.pull_request.number }}
+      APP_NAME: preview-pr-${{ github.event.pull_request.number }}
+      PREVIEW_DOMAIN: ${{ vars.PREVIEW_DOMAIN || 'preview.yourdomain.com' }}
+      COOLIFY_BASE_URL: ${{ secrets.COOLIFY_BASE_URL }}
+      COOLIFY_API_TOKEN: ${{ secrets.COOLIFY_API_TOKEN }}
+      COOLIFY_PROJECT_UUID: ${{ vars.COOLIFY_PROJECT_UUID }}
+      COOLIFY_SERVER_UUID: ${{ vars.COOLIFY_SERVER_UUID }}
+      COOLIFY_DESTINATION_UUID: ${{ vars.COOLIFY_DESTINATION_UUID }}
+    outputs:
+      preview_url: ${{ steps.compute.outputs.preview_url }}
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Compute preview URL
+        id: compute
+        run: |
+          FQDN="pr-${PR_NUMBER}.${PREVIEW_DOMAIN}"
+          URL="https://${FQDN}"
+          echo "fqdn=${FQDN}" >> "$GITHUB_OUTPUT"
+          echo "preview_url=${URL}" >> "$GITHUB_OUTPUT"
+          echo "Preview URL: ${URL}"
+
+      - name: Create or update Coolify application
+        id: upsert
+        env:
+          FQDN: ${{ steps.compute.outputs.fqdn }}
+          PREVIEW_URL: ${{ steps.compute.outputs.preview_url }}
+        run: |
+          set -euo pipefail
+
+          # Look up an existing application by name. Coolify returns an array of
+          # applications for the project; we filter by name locally.
+          existing_uuid=$(curl -fsS \
+            -H "Authorization: Bearer ${COOLIFY_API_TOKEN}" \
+            "${COOLIFY_BASE_URL}/api/v1/applications" \
+            | jq -r --arg name "${APP_NAME}" '.[] | select(.name == $name) | .uuid' \
+            | head -n1)
+
+          if [ -z "${existing_uuid}" ] || [ "${existing_uuid}" = "null" ]; then
+            echo "Creating new Coolify application ${APP_NAME}"
+            payload=$(jq -n \
+              --arg name "${APP_NAME}" \
+              --arg project_uuid "${COOLIFY_PROJECT_UUID}" \
+              --arg server_uuid "${COOLIFY_SERVER_UUID}" \
+              --arg destination_uuid "${COOLIFY_DESTINATION_UUID}" \
+              --arg git_repository "https://github.com/${GITHUB_REPOSITORY}" \
+              --arg git_branch "${GITHUB_HEAD_REF}" \
+              --arg fqdn "${FQDN}" \
+              --arg base_url "${PREVIEW_URL}" \
+              '{
+                name: $name,
+                project_uuid: $project_uuid,
+                server_uuid: $server_uuid,
+                destination_uuid: $destination_uuid,
+                git_repository: $git_repository,
+                git_branch: $git_branch,
+                build_pack: "dockercompose",
+                docker_compose_location: "/docker-compose.preview.yml",
+                ports_exposes: "3000",
+                fqdn: $fqdn,
+                environment_variables: [
+                  { key: "BASE_URL", value: $base_url, is_preview: false },
+                  { key: "NODE_ENV", value: "production", is_preview: false }
+                ]
+              }')
+
+            response=$(curl -fsS \
+              -X POST \
+              -H "Authorization: Bearer ${COOLIFY_API_TOKEN}" \
+              -H "Content-Type: application/json" \
+              -d "${payload}" \
+              "${COOLIFY_BASE_URL}/api/v1/applications/public")
+
+            uuid=$(echo "${response}" | jq -r '.uuid // .application.uuid')
+          else
+            echo "Updating existing Coolify application ${APP_NAME} (${existing_uuid})"
+            uuid="${existing_uuid}"
+
+            update_payload=$(jq -n \
+              --arg git_branch "${GITHUB_HEAD_REF}" \
+              --arg fqdn "${FQDN}" \
+              --arg base_url "${PREVIEW_URL}" \
+              '{
+                git_branch: $git_branch,
+                fqdn: $fqdn,
+                environment_variables: [
+                  { key: "BASE_URL", value: $base_url, is_preview: false }
+                ]
+              }')
+
+            curl -fsS \
+              -X PATCH \
+              -H "Authorization: Bearer ${COOLIFY_API_TOKEN}" \
+              -H "Content-Type: application/json" \
+              -d "${update_payload}" \
+              "${COOLIFY_BASE_URL}/api/v1/applications/${uuid}" > /dev/null
+          fi
+
+          if [ -z "${uuid}" ] || [ "${uuid}" = "null" ]; then
+            echo "Failed to resolve Coolify application UUID" >&2
+            exit 1
+          fi
+
+          echo "app_uuid=${uuid}" >> "$GITHUB_OUTPUT"
+
+      - name: Trigger Coolify deploy
+        env:
+          APP_UUID: ${{ steps.upsert.outputs.app_uuid }}
+        run: |
+          set -euo pipefail
+          curl -fsS \
+            -X POST \
+            -H "Authorization: Bearer ${COOLIFY_API_TOKEN}" \
+            "${COOLIFY_BASE_URL}/api/v1/deploy?uuid=${APP_UUID}&force=true" \
+            | jq .
+
+      - name: Wait for preview to be healthy
+        env:
+          PREVIEW_URL: ${{ steps.compute.outputs.preview_url }}
+        run: |
+          set -euo pipefail
+          echo "Polling ${PREVIEW_URL}/health for up to 10 minutes..."
+          deadline=$(( $(date +%s) + 600 ))
+          while [ "$(date +%s)" -lt "${deadline}" ]; do
+            status=$(curl -sk -o /dev/null -w "%{http_code}" "${PREVIEW_URL}/health" || echo "000")
+            if [ "${status}" = "200" ]; then
+              echo "Preview is healthy (HTTP 200)."
+              exit 0
+            fi
+            echo "Still waiting... (last status: ${status})"
+            sleep 10
+          done
+          echo "Preview did not become healthy within the timeout." >&2
+          exit 1
+
+      - name: Comment preview URL on PR
+        if: always() && steps.compute.outputs.preview_url != ''
+        uses: marocchino/sticky-pull-request-comment@v2
+        with:
+          header: coolify-preview
+          message: |
+            Coolify preview environment is live: ${{ steps.compute.outputs.preview_url }}
+
+  run-autonoma:
+    name: Run Autonoma E2E tests
+    runs-on: ubuntu-latest
+    needs: deploy-preview
+    timeout-minutes: 15
+    env:
+      PREVIEW_URL: ${{ needs.deploy-preview.outputs.preview_url }}
+      AUTONOMA_API_KEY: ${{ secrets.AUTONOMA_API_KEY }}
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Trigger Autonoma tests
+        run: |
+          chmod +x scripts/trigger-autonoma.sh
+          ./scripts/trigger-autonoma.sh
